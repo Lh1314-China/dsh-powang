@@ -1,0 +1,5 @@
+# dsh-powang bundle patch.
+- insert:
+    - id: powang
+      name: 'dsh-powang'
+      config: {}
