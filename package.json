@@ -1,59 +1,55 @@
 {
-  "name": "dsh-powang",
-  "version": "0.2.0",
-  "type": "module",
-  "description": "破妄：把工程经验沉淀成可检索的卡片（FTS + LIKE，可选语义向量；独立可用，可与 cortex 并存）",
-  "main": "index.js",
-  "exports": {
-    ".": "./index.js",
-    "./client": "./client.js",
-    "./package.json": "./package.json"
-  },
-  "files": [
-    "index.js",
-    "client.js",
-    "cordis.patch.yml",
-    "README.md",
-    "LICENSE"
-  ],
-  "dsh": {
-    "manifestVersion": 1,
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "platform": "web",
-      "immediately": true,
-      "inject": []
-    },
-    "compatibility": {
-      "dsh": ">=0.2.1-rc.2 <0.5.0",
-      "node": ">=22",
-      "profiles": [
-        "desktop",
-        "web"
-      ]
-    }
-  },
-  "engines": {
-    "node": ">=22"
-  },
-  "license": "MIT",
-  "author": {
-    "name": "Lh1314-China",
-    "url": "https://github.com/Lh1314-China"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/Lh1314-China/dsh-powang.git"
-  },
-  "homepage": "https://github.com/Lh1314-China/dsh-powang#readme",
-  "bugs": {
-    "url": "https://github.com/Lh1314-China/dsh-powang/issues"
-  },
-  "keywords": [
-    "dsh",
-    "dsh-plugin",
-    "deepseek-harness"
-  ]
+    "name":  "dsh-powang",
+    "version":  "0.2.4",
+    "type":  "module",
+    "description":  "破妄 · 助手的左脑：工作记忆与时序经验检索（独立可用，可选与 cortex 联动）",
+    "main":  "index.js",
+    "exports":  {
+                    ".":  "./index.js",
+                    "./client":  "./client.js",
+                    "./package.json":  "./package.json"
+                },
+    "files":  [
+                  "index.js",
+                  "client.js",
+                  "idle-digest.mjs",
+                  "cordis.patch.yml",
+                  "CHANGELOG.md",
+                  "README.md",
+                  "LICENSE"
+              ],
+    "dsh":  {
+                "manifestVersion":  1,
+                "bundle":  {
+                               "patch":  "./cordis.patch.yml"
+                           },
+                "client":  {
+                               "platform":  "web",
+                               "immediately":  true,
+                               "inject":  [
+
+                                          ]
+                           }
+            },
+    "engines":  {
+                    "node":  "\u003e=22"
+                },
+    "license":  "MIT",
+    "keywords":  [
+                     "dsh",
+                     "dsh-plugin",
+                     "deepseek-harness",
+                     "mcp",
+                     "knowledge-base",
+                     "engineering-memory",
+                     "sqlite",
+                     "full-text-search",
+                     "lessons-learned",
+                     "ai-tools",
+                     "engineering",
+                     "agent-tools"
+                 ],
+    "scripts":  {
+                    "test":  "node --test test/"
+                }
 }

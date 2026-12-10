@@ -1,4 +1,4 @@
-// 破妄 · 工程经验左脑
+// 破妄 · 助手的左脑
 //
 // 实现进度（设计 v0.6 §12，2026-11-29 核实）：
 //   P1 骨架 ✅（建库 / wake / sleep / status / index / FTS 触发器）
@@ -17,6 +17,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { mkdirSync, existsSync } from 'node:fs'
+import { createIdleDigest, digestHint } from './idle-digest.mjs'
 
 export const name = 'dsh-powang'
 export const inject = ['tools', 'systemPrompt']
@@ -31,7 +32,8 @@ let AWAKE_REASON = ''
 const SCHEMA_VERSION = 2
 
 // P1 建的表；P2.5 加 pw_vec（语义向量，复用 cortex 的 bge-m3）
-const DDL = `
+// 2026-12-10：导出给测试用（test/schema.test.mjs 要在临时库里复现同一套表）。
+export const DDL = `
 CREATE TABLE IF NOT EXISTS pw_project (
   id          TEXT PRIMARY KEY,
   name        TEXT NOT NULL,
@@ -207,12 +209,36 @@ function approxTokens(s) {
   return (s.match(CJK) || []).length + Math.ceil(s.replace(CJK, '').length / 4)
 }
 
+// 2026-12-05 助手：注入预算 200 → 560。
+// 原来的 200 是给「一句话人格」定的；11-29 把人格加强成 19 行工程专家（用户要求）之后
+// 预算没跟着改 —— 实测人格块本身 441 token，200 的预算每次都从尾巴砍掉 12 行，
+// 包括第 4 条硬线、【条件反射】全部、【边界】全部，以及后面的项目名与收口提醒。
+// 也就是说那次加强只兑现了 7/19。这里让预算配得上内容；
+// 同时下面加了「截断必须可见」的标记，不再允许悄悄砍。
+// 2026-12-09 助手：560 → 640。加了【收口 · 每完成一小轮就问这三句】之后
+// 完整注入实测约 600 token，560 会把收口块最后两句砍掉 —— 又变成「写了但没进模型」。
+const INJECT_BUDGET_TOKENS = 640
+
 export function apply(ctx, config = {}) {
   const disposers = []
   const log = (m) => { try { ctx.logger?.info?.(`[powang] ${m}`) } catch { /* 日志失败不许拖垮 */ } }
 
   let db = null
   let dataRoot = ''
+  let idleDigest = null
+  let idleCache = { at: 0, state: null }
+
+  // 空闲状态带 30 秒缓存：注入每轮读、status 被面板轮询读，
+  // 不缓存的话每次都要递归扫会话目录（172 个文件）。
+  const IDLE_CACHE_MS = 30000
+  const getIdleState = () => {
+    if (!idleDigest) return null
+    const now = Date.now()
+    if (!idleCache.state || now - idleCache.at > IDLE_CACHE_MS) {
+      idleCache = { at: now, state: idleDigest.inspect(now) }
+    }
+    return idleCache.state
+  }
 
   const openDb = () => {
     dataRoot = config.dataRoot || join(homedir(), '.dsh', 'powang')
@@ -222,18 +248,18 @@ export function apply(ctx, config = {}) {
       const dbPath = join(dataRoot, 'powang.db')
       handle = new DatabaseSync(dbPath)
 
-      // journal_mode 返回值要检查：网络盘/只读挂载会静默退成 delete（砚儿 P1 复核 ④）
+      // journal_mode 返回值要检查：网络盘/只读挂载会静默退成 delete（review P1 复核 ④）
       const jm = handle.prepare('PRAGMA journal_mode = WAL').get()
       const actualMode = String(jm?.journal_mode ?? '').toLowerCase()
       if (actualMode !== 'wal') log(`⚠️ journal_mode 实际是 ${actualMode || '未知'}，不是 wal`)
 
       handle.exec('PRAGMA foreign_keys = ON;')
-      // 多连接时别立刻 SQLITE_BUSY，等一会儿（砚儿 P1 复核 ④）
+      // 多连接时别立刻 SQLITE_BUSY，等一会儿（review P1 复核 ④）
       handle.exec('PRAGMA busy_timeout = 5000;')
 
       handle.exec(DDL)
 
-      // ── schema_version：先读后比，**绝不无条件覆盖**（砚儿 P1 复核 ② 真 bug）──
+      // ── schema_version：先读后比，**绝不无条件覆盖**（review P1 复核 ② 真 bug）──
       // 旧写法会把 v99 的老库静默标成 v1，下次查询对着「以为已迁移」的结构跑，
       // 报错是 no such column，离根因很远。升级那天全崩就是这种写法。
       let stored = null
@@ -258,7 +284,7 @@ export function apply(ctx, config = {}) {
         try { handle.close() } catch { /* ignore */ }
         return null
       } else if (stored < SCHEMA_VERSION) {
-        // ⚠️ P0（砚儿 2026-11-29）：这里原来只打日志、**不写版本号**，于是
+        // ⚠️ P0（review 2026-11-29）：这里原来只打日志、**不写版本号**，于是
         //   stored 永远是 1、SCHEMA_VERSION 永远 2 → `stored !== SCHEMA_VERSION` 恒真
         //   → 每次启动都跑一次 FTS 全量 rebuild。P1 的 4.2 修掉的正是这个，又回来了。
         //
@@ -274,10 +300,10 @@ export function apply(ctx, config = {}) {
       } // stored === SCHEMA_VERSION：什么都不做
 
       // 外部内容表在「库已存在 / 加过列 / 导入过历史卡」时必须重建 FTS，
-      // 否则表现为「库里明明有这张卡，就是搜不到」且不报错（砚儿 P1 复核 ③）
+      // 否则表现为「库里明明有这张卡，就是搜不到」且不报错（review P1 复核 ③）
       //
       // 但**不要每次启动都跑**：5000 卡时 trigram 重建是几百毫秒级，
-      // 每重启一次 DSH 就付一次（砚儿 P1 修复复核 4.2）。
+      // 每重启一次 DSH 就付一次（review P1 修复复核 4.2）。
       // 只在首建 / 版本变化时跑。
       if (stored === null || stored !== SCHEMA_VERSION) {
         try {
@@ -291,13 +317,172 @@ export function apply(ctx, config = {}) {
       log(`库就绪：${dbPath}`)
       return handle
     } catch (error) {
-      // 单独走 error 级别：静默降级和「诚实」是两件事（砚儿 P1 复核 ⑤）
+      // 单独走 error 级别：静默降级和「诚实」是两件事（review P1 复核 ⑤）
       const msg = error instanceof Error ? error.message : String(error)
-      // 不关会泄漏句柄 + 锁住 db 文件（砚儿 P1 修复复核 P1）
+      // 不关会泄漏句柄 + 锁住 db 文件（review P1 修复复核 P1）
       try { handle?.close?.() } catch { /* 关不掉也别拖垮 */ }
       try { ctx.logger?.error?.(`[powang] 库打不开：${msg}`) } catch { log(`库打不开：${msg}`) }
       return null
     }
+  }
+
+  // ── 唤醒 / 休眠 / 状态：工具与面板共用同一套实现 ────────────────
+  // 2026-12-03：右下角按钮和微面板要调同一件事，逻辑只写一处。
+  // 两处各写一份的话，迟早出现「工具说睡了、面板还显示醒着」。
+  const wakeBrain = ({ project, reason } = {}) => {
+    if (AWAKE) {
+      return { text: `破妄已醒（自 ${AWAKE_SINCE}，原因：${AWAKE_REASON || '—'}）` }
+    }
+    AWAKE = true
+    AWAKE_SINCE = nowIso()
+    AWAKE_REASON = String(reason ?? '').slice(0, 200)
+    const scope = project ? `（限定项目：${project}）` : ''
+    let projLine = ''
+    try {
+      if (db) {
+        const rows = db.prepare("SELECT name, status FROM pw_project WHERE status = 'active' ORDER BY last_active DESC LIMIT 12").all()
+        if (rows.length) projLine = `\n活跃项目 ${rows.length}：${rows.map((r) => r.name).join(' / ')}`
+      }
+    } catch { /* 读不到就不报项目 */ }
+    // P2.5：醒来顺手把没向量的旧卡补上（异步，不阻塞唤醒）
+    // ⚠️ P1（review 2026-11-29）：原来逐张补 + 硬编码 6000ms，第一张就撞 Ollama 冷启动
+    //    （冷启动实测 7867ms）→ 一张都补不上。实证：重启后 pw_vec 是 0 行。
+    //    改成**批量 + 15s**。
+    void (async () => {
+      try {
+        if (!db) return
+        const missing = db.prepare(`
+          SELECT c.id, c.title, c.problem, c.solution, c.evidence FROM pw_card c
+          LEFT JOIN pw_vec v ON v.card_id = c.id
+          WHERE c.status = 'active' AND v.card_id IS NULL LIMIT 200
+        `).all()
+        if (!missing.length) return
+        const BATCH = 20
+        let done = 0
+        for (let i = 0; i < missing.length; i += BATCH) {
+          const slice = missing.slice(i, i + BATCH)
+          try {
+            const texts = slice.map((c) => [c.title, c.problem, c.solution, c.evidence].filter(Boolean).join('\n'))
+            const vs = await embedTexts(texts, { timeoutMs: EMBED_TIMEOUT_COLD })
+            for (let k = 0; k < slice.length; k += 1) {
+              db.prepare('INSERT OR REPLACE INTO pw_vec(card_id, dim, model, vec, updated_at) VALUES (?,?,?,?,?)')
+                .run(slice[k].id, EMBED_DIM, EMBED_MODEL, vecToBlob(vs[k]), nowIso())
+              done += 1
+            }
+          } catch { break } // Ollama 挂了就整体停，不逐张硬试
+        }
+        if (done) log(`破妄：补了 ${done} 张卡的向量（批量 ${BATCH}/次）`)
+      } catch { /* 补不上不影响用 */ }
+    })()
+    // 醒来时也要能看见「有工作段没收口」：睡着时注入是零字节，
+    // 光靠注入提醒等于「不开破妄就永远不知道」（2026-12-09 发现的缺口）。
+    let digestLine = ''
+    try {
+      const hint = digestHint(getIdleState(), { compact: true })
+      if (hint) digestLine = `\n${hint}`
+    } catch {
+      /* 提示失败不影响唤醒 */
+    }
+    return { text: `破妄已醒${scope}。主意识仍是助手，我只负责经验与检索。${projLine}${digestLine}` }
+  }
+
+  const sleepBrain = ({ summary } = {}) => {
+    if (!AWAKE) return { text: '破妄本来就是睡着的。' }
+    const since = AWAKE_SINCE
+    AWAKE = false
+    AWAKE_SINCE = null
+    AWAKE_REASON = ''
+    let extra = ''
+    const note = String(summary ?? '').trim()
+    if (note) {
+      try {
+        if (db) {
+          db.prepare('INSERT INTO pw_session(id, summary, status, started_at, ended_at) VALUES (?,?,?,?,?)')
+            .run(`pws_${Date.now().toString(36)}`, note.slice(0, 2000), 'done', since, nowIso())
+          extra = '\n本场摘要已记。'
+        }
+      } catch { extra = '\n（摘要没写进去，但不影响休眠）' }
+    }
+    return { text: `破妄睡了（醒于 ${since}）。注入已归零。${extra}` }
+  }
+
+  // 状态只有一个数据源：工具、面板、右下角按钮全读它
+  const readStatus = () => {
+    // 待收口状态也放进 status：面板和 powang_status 都能看见，
+    // 不再只有「醒着并且刚好注入了」那一刻才知道。
+    let digest = null
+    try {
+      const st = getIdleState()
+      if (st) {
+        digest = {
+          due: Boolean(st.due),
+          idleMinutes: Math.max(1, Math.round(Number(st.idleMs ?? 0) / 60000)),
+          files: Array.isArray(st.files) ? st.files.length : 0,
+          hint: digestHint(st, { compact: true }),
+        }
+      }
+    } catch {
+      digest = null
+    }
+    const base = {
+      ok: true,
+      awake: AWAKE,
+      awakeSince: AWAKE_SINCE,
+      awakeReason: AWAKE_REASON,
+      // 破妄的「模式」：醒 = 工程模式；睡 = 普通模式（零注入）
+      mode: AWAKE ? 'engineering' : 'normal',
+      dbOk: false,
+      ...(digest ? { digest } : {}),
+    }
+    if (!db) {
+      return {
+        ...base,
+        error: '库未打开（数据目录不可写，或库比插件新而被拒绝启动）',
+      }
+    }
+    try {
+      const p = db.prepare('SELECT COUNT(*) AS n FROM pw_project').get()
+      const c = db.prepare("SELECT COUNT(*) AS n FROM pw_card WHERE status = 'active'").get()
+      const v = db.prepare("SELECT value FROM pw_state WHERE key = 'schema_version'").get()
+      const total = Number(c?.n ?? 0)
+      let vectors = null
+      let vecError = null
+      try {
+        vectors = Number(db.prepare("SELECT COUNT(*) AS n FROM pw_vec WHERE card_id IN (SELECT id FROM pw_card WHERE status = 'active')").get()?.n ?? 0)
+      } catch (error) {
+        vecError = String(error?.message ?? error)
+      }
+      return {
+        ...base,
+        dbOk: true,
+        dbPath: join(dataRoot, 'powang.db'),
+        projects: p?.n ?? 0,
+        cards: total,
+        vectors,
+        schemaVersion: v?.value ?? null,
+        ...(vecError ? { vecError } : {}),
+      }
+    } catch (error) {
+      return { ...base, error: String(error?.message ?? error) }
+    }
+  }
+
+  // 工具的文字版：与 readStatus 同源，不另算一遍
+  const statusText = (s) => {
+    const lines = [`状态：${s.awake ? `醒着（自 ${s.awakeSince}）` : '睡着（零注入）'}`]
+    if (s.awake && s.awakeReason) lines.push(`唤醒原因：${s.awakeReason}`)
+    if (!s.dbOk) {
+      lines.push('库：未打开（数据目录不可写，或库比插件新而被拒绝启动）')
+      return lines.join('\n')
+    }
+    lines.push(`库：${s.dbPath}`)
+    lines.push(`项目 ${s.projects} · 活跃卡片 ${s.cards} · schema v${s.schemaVersion ?? '?'}`)
+    if (s.vectors != null) {
+      lines.push(`向量：已启用（${s.vectors}/${s.cards} 张卡有向量）${s.vectors < s.cards ? '，缺的下次 wake 自动补' : ''}`)
+    } else if (s.vecError) {
+      lines.push(`向量：状态读不到（${s.vecError}）`)
+    }
+    return lines.join('\n')
   }
 
   // ── 四个工具（P1 只这些，不碰检索）────────────────────────────
@@ -316,51 +501,7 @@ export function apply(ctx, config = {}) {
       output: TEXT_OUTPUT,
       isConcurrencySafe: () => false,
       async execute(args = {}) {
-        if (AWAKE) {
-          return { text: `破妄已醒（自 ${AWAKE_SINCE}，原因：${AWAKE_REASON || '—'}）` }
-        }
-        AWAKE = true
-        AWAKE_SINCE = nowIso()
-        AWAKE_REASON = String(args.reason ?? '').slice(0, 200)
-        const scope = args.project ? `（限定项目：${args.project}）` : ''
-        let projLine = ''
-        try {
-          if (db) {
-            const rows = db.prepare("SELECT name, status FROM pw_project WHERE status = 'active' ORDER BY last_active DESC LIMIT 12").all()
-            if (rows.length) projLine = `\n活跃项目 ${rows.length}：${rows.map((r) => r.name).join(' / ')}`
-          }
-        } catch { /* 读不到就不报项目 */ }
-        // P2.5：醒来顺手把没向量的旧卡补上（异步，不阻塞唤醒）
-        // ⚠️ P1（砚儿 2026-11-29）：原来逐张补 + 硬编码 6000ms，第一张就撞 Ollama 冷启动
-        //    （冷启动实测 7867ms）→ 一张都补不上。实证：重启后 pw_vec 是 0 行。
-        //    改成**批量 + 15s**。
-        void (async () => {
-          try {
-            if (!db) return
-            const missing = db.prepare(`
-              SELECT c.id, c.title, c.problem, c.solution, c.evidence FROM pw_card c
-              LEFT JOIN pw_vec v ON v.card_id = c.id
-              WHERE c.status = 'active' AND v.card_id IS NULL LIMIT 200
-            `).all()
-            if (!missing.length) return
-            const BATCH = 20
-            let done = 0
-            for (let i = 0; i < missing.length; i += BATCH) {
-              const slice = missing.slice(i, i + BATCH)
-              try {
-                const texts = slice.map((c) => [c.title, c.problem, c.solution, c.evidence].filter(Boolean).join('\n'))
-                const vs = await embedTexts(texts, { timeoutMs: EMBED_TIMEOUT_COLD })
-                for (let k = 0; k < slice.length; k += 1) {
-                  db.prepare('INSERT OR REPLACE INTO pw_vec(card_id, dim, model, vec, updated_at) VALUES (?,?,?,?,?)')
-                    .run(slice[k].id, EMBED_DIM, EMBED_MODEL, vecToBlob(vs[k]), nowIso())
-                  done += 1
-                }
-              } catch { break } // Ollama 挂了就整体停，不逐张硬试
-            }
-            if (done) log(`破妄：补了 ${done} 张卡的向量（批量 ${BATCH}/次）`)
-          } catch { /* 补不上不影响用 */ }
-        })()
-        return { text: `破妄已醒${scope}。主意识不变，我只负责经验与检索。${projLine}` }
+        return wakeBrain({ project: args.project, reason: args.reason })
       },
       presentCall: () => ({ card: 'generic', title: '破妄·醒', kind: 'other' }),
     },
@@ -377,23 +518,7 @@ export function apply(ctx, config = {}) {
       output: TEXT_OUTPUT,
       isConcurrencySafe: () => false,
       async execute(args = {}) {
-        if (!AWAKE) return { text: '破妄本来就是睡着的。' }
-        const since = AWAKE_SINCE
-        AWAKE = false
-        AWAKE_SINCE = null
-        AWAKE_REASON = ''
-        let extra = ''
-        const summary = String(args.summary ?? '').trim()
-        if (summary) {
-          try {
-            if (db) {
-              db.prepare('INSERT INTO pw_session(id, summary, status, started_at, ended_at) VALUES (?,?,?,?,?)')
-                .run(`pws_${Date.now().toString(36)}`, summary.slice(0, 2000), 'done', since, nowIso())
-              extra = '\n本场摘要已记。'
-            }
-          } catch { extra = '\n（摘要没写进去，但不影响休眠）' }
-        }
-        return { text: `破妄睡了（醒于 ${since}）。注入已归零。${extra}` }
+        return sleepBrain({ summary: args.summary })
       },
       presentCall: () => ({ card: 'generic', title: '破妄·睡', kind: 'other' }),
     },
@@ -404,31 +529,7 @@ export function apply(ctx, config = {}) {
       output: TEXT_OUTPUT,
       isConcurrencySafe: () => true,
       async execute() {
-        const lines = [`状态：${AWAKE ? `醒着（自 ${AWAKE_SINCE}）` : '睡着（零注入）'}`]
-        if (AWAKE && AWAKE_REASON) lines.push(`唤醒原因：${AWAKE_REASON}`)
-        if (!db) {
-          lines.push('库：未打开（数据目录不可写，或库比插件新而被拒绝启动）')
-          return { text: lines.join('\n') }
-        }
-        try {
-          const p = db.prepare('SELECT COUNT(*) AS n FROM pw_project').get()
-          const c = db.prepare('SELECT COUNT(*) AS n FROM pw_card WHERE status = \'active\'').get()
-          const v = db.prepare("SELECT value FROM pw_state WHERE key = 'schema_version'").get()
-          lines.push(`库：${join(dataRoot, 'powang.db')}`)
-          lines.push(`项目 ${p?.n ?? 0} · 活跃卡片 ${c?.n ?? 0} · schema v${v?.value ?? '?'}`)
-          // 2026-11-29：这行原来写死「向量检索：P2 才启用（P1 只有 FTS）」，
-          // 而 P2.5 早已把向量接上——状态工具撒谎比没有状态更糟。改成现查。
-          try {
-            const total = Number(c?.n ?? 0)
-            const vecN = Number(db.prepare("SELECT COUNT(*) AS n FROM pw_vec WHERE card_id IN (SELECT id FROM pw_card WHERE status = 'active')").get()?.n ?? 0)
-            lines.push(`向量：已启用（${vecN}/${total} 张卡有向量）${vecN < total ? '，缺的下次 wake 自动补' : ''}`)
-          } catch (error) {
-            lines.push(`向量：状态读不到（${error instanceof Error ? error.message : String(error)}）`)
-          }
-        } catch (error) {
-          lines.push(`库读取失败：${error instanceof Error ? error.message : String(error)}`)
-        }
-        return { text: lines.join('\n') }
+        return { text: statusText(readStatus()) }
       },
       presentCall: () => ({ card: 'generic', title: '破妄·状态', kind: 'other' }),
     },
@@ -526,7 +627,7 @@ export function apply(ctx, config = {}) {
           } catch {
             vecNote = ' · 向量 ⚠️ 没算上（Ollama 没跑？不影响 FTS/LIKE）'
           }
-          // 立即回读：直接查索引行，**不走 MATCH**（砚儿 P2 复核 P0-2）
+          // 立即回读：直接查索引行，**不走 MATCH**（review P2 复核 P0-2）
           // MATCH 对 2 字标题会搜不到，但索引其实是好的 —— 那样会误报"没搜到"
           let indexed = false
           try {
@@ -569,7 +670,7 @@ export function apply(ctx, config = {}) {
         const limit = Math.max(1, Math.min(20, Number(args.limit ?? 5)))
         const t0 = Date.now()
 
-        // 词集**两路共用同一个**（砚儿 P2 复核：两路词不同，RRF 就不是在比同一件事）
+        // 词集**两路共用同一个**（review P2 复核：两路词不同，RRF 就不是在比同一件事）
         const allWords = q.split(/\s+/).filter(Boolean)
         const MAX_WORDS = 8
         const words = allWords.slice(0, MAX_WORDS)
@@ -577,7 +678,7 @@ export function apply(ctx, config = {}) {
           ? `\n⚠️ query 有 ${allWords.length} 个词，只用了前 ${MAX_WORDS} 个：${words.join(' ')}`
           : ''
 
-        // 过滤谓词：三路必须**逐字一致**（砚儿 RRF 复核 ③）
+        // 过滤谓词：三路必须**逐字一致**（review RRF 复核 ③）
         let projId = null
         if (args.project) {
           const p = db.prepare('SELECT id FROM pw_project WHERE name = ?').get(String(args.project))
@@ -591,7 +692,7 @@ export function apply(ctx, config = {}) {
         if (kindFilter) { extraWhere.push('c.kind = ?'); extraArgs.push(kindFilter) }
         const tail = extraWhere.length ? ' AND ' + extraWhere.join(' AND ') : ''
 
-        // ⚠️ P1（砚儿 2026-11-29）：「多少张卡没向量」必须在**两个出口共用同一个数**。
+        // ⚠️ P1（review 2026-11-29）：「多少张卡没向量」必须在**两个出口共用同一个数**。
         //    原来只在 ranks.size===0 的分支里数，成功出口那句 `vecNoVec > 0` 永远为 false —— 死代码。
         //    现在进来就数一次。
         let vecNoVec = 0
@@ -608,7 +709,7 @@ export function apply(ctx, config = {}) {
         const K_RRF = 60
         const W_LIKE = 1.0
         const W_FTS = 0.8
-        // ⚠️ 砚儿 2026-11-29 说得对：向量只在另两路全空时才跑，那时它一定是唯一候选，
+        // ⚠️ review 2026-11-29 说得对：向量只在另两路全空时才跑，那时它一定是唯一候选，
         //    W_VEC 对排序**毫无作用**。这不是三路融合，是「两路 + 语义兜底」。
         //    保留这个常量只是为了公式统一；真要做融合，得让向量在另两路有结果时也参与。
         const W_VEC = 0.6
@@ -624,7 +725,7 @@ export function apply(ctx, config = {}) {
         let errNote = ''
 
         // ── 路①：FTS（每个词单独包引号，**用空格连接**）──
-        // ⚠️ 三件事都是实测过的（砚儿 P2 复核 P0-1）：
+        // ⚠️ 三件事都是实测过的（review P2 复核 P0-1）：
         //   1. 整串当短语 `"MATCH 别名"` → 0 行（词在标题里不相邻就搜不到）
         //   2. 显式 AND 字面 `"MATCH" AND "别名"` → 0 行（trigram 下 AND 是个坑）
         //   3. 空格连接 `"MATCH" "别名"` → 1 行  ← 唯一可用
@@ -645,7 +746,7 @@ export function apply(ctx, config = {}) {
         }
 
         // ── 路②：LIKE（多词 AND；必须自带 ORDER BY，否则 rank = 插入顺序）──
-        // ⚠️ 通配符必须转义（砚儿 2026-11-29：路由那边已修，工具这边不能落后）
+        // ⚠️ 通配符必须转义（review 2026-11-29：路由那边已修，工具这边不能落后）
         const escLike = (s) => String(s).replace(/[\\%_]/g, (m) => '\\' + m)
         try {
           const groups = []
@@ -680,7 +781,7 @@ export function apply(ctx, config = {}) {
         let vecOk = false
         let vecErr = ''
         let vecSkipped = false
-        let vecBest = 0    // 最高相似度（即使没过阈值也说，砚儿：别让人猜为什么没中）
+        let vecBest = 0    // 最高相似度（即使没过阈值也说，review：别让人猜为什么没中）
         let vecDimBad = 0  // 维度对不上的卡（原来静默 continue，现在报出来）
         if (ranks.size === 0) {
           try {
@@ -711,7 +812,7 @@ export function apply(ctx, config = {}) {
         }
 
         // ── 统一算 mode / 降级 / 截断，供**所有出口**使用 ──
-        // 砚儿 P2 修复复核：关键信息不能只在 happy path 给。
+        // review P2 修复复核：关键信息不能只在 happy path 给。
         // 凡截断、丢弃、降级，必须出现在成功 / 空 / 报错每一条 return 上。
         const laneStatus = [ftsOk ? 'fts' : null, likeOk ? 'like' : null, vecOk ? 'vec' : null].filter(Boolean)
         const liveMode = laneStatus.length === 3 ? 'tri'
@@ -733,10 +834,10 @@ export function apply(ctx, config = {}) {
             '② 缩短关键词（2 字词也能搜）',
             '③ 先用 powang_index 确认项目名',
           ].join('')
-          // 别写死「两路都跑过」——挂了哪一路就只剩几路，那句话会和 degradedNote 打架（砚儿 P2 三出口复核 P3）
+          // 别写死「两路都跑过」——挂了哪一路就只剩几路，那句话会和 degradedNote 打架（review P2 三出口复核 P3）
           const laneNote = laneStatus.length === 0 ? '三路都挂了'
             : `只剩 ${laneStatus.join('+')} 在跑，没中`
-          // 砚儿 2026-11-29：真相关与噪声重叠（真相关最低 0.447、噪声最高 0.473），
+          // review 2026-11-29：真相关与噪声重叠（真相关最低 0.447、噪声最高 0.473），
           // 阈值不能降。但**必须告诉人差多少**，否则「没搜到」像系统故障。
           const vecHint = !vecSkipped && vecOk && vecBest > 0
             ? `\n💡 语义路最佳相似度 ${vecBest.toFixed(3)}（阈值 0.5），差 ${(0.5 - vecBest).toFixed(3)} 没进来`
@@ -783,7 +884,7 @@ export function apply(ctx, config = {}) {
           })
         }
 
-        // 访问计数：合成**一条** UPDATE（不是 N 条独立写；砚儿 P2 复核 P1）
+        // 访问计数：合成**一条** UPDATE（不是 N 条独立写；review P2 复核 P1）
         if (out.length) {
           try {
             const ids = out.map((h) => h.id)
@@ -799,7 +900,7 @@ export function apply(ctx, config = {}) {
           const ev = h.evidence ? ` · ${h.evidence}` : ''
           return `${i + 1}. [#${h.id}] ${h.title}（${h.kind}，路：${h.lanes.join('+')}）\n   ${h.summary}${ev}`
         })
-        // 成功出口的语义状态：别把「跳过」和「挂了」说成一样（砚儿：这两句会打架）
+        // 成功出口的语义状态：别把「跳过」和「挂了」说成一样（review：这两句会打架）
         const vecLabel = vecOk ? '语义命中' : vecSkipped ? '语义未参与' : `语义路挂了`
         return {
           text: `搜到 ${out.length} 条（${took}ms，mode=${liveMode}，${vecLabel}）${commonNotes}${vecNoVec > 0 ? `\n⚠️ 有 ${vecNoVec} 张卡还没有向量（wake 一次会自动补）` : ''}${vecDimBad > 0 ? `\n⚠️ 有 ${vecDimBad} 张卡的向量维度对不上` : ''}\n${lines.join('\n')}`,
@@ -840,10 +941,80 @@ export function apply(ctx, config = {}) {
       },
       presentCall: () => ({ card: 'generic', title: '破妄·卡', kind: 'other' }),
     },
+    {
+      name: 'powang_digest',
+      description:
+        '空闲工作段收口：list 看「30 分钟没动静」这一段有哪些会话文件待提炼；commit 标记已提炼（写完卡片、检查过 cortex 之后再调）。',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          action: { type: 'string', enum: ['list', 'commit'], description: 'list=只看，commit=标记已提炼' },
+          until: { type: 'number', description: 'commit 用：list 返回的 until（毫秒时间戳）' },
+        },
+        required: ['action'],
+      },
+      output: TEXT_OUTPUT,
+      isConcurrencySafe: (args) => String(args?.action ?? 'list') === 'list',
+      async execute(args = {}) {
+        if (!idleDigest) return { text: '空闲检测没起来（看日志）。' }
+        const action = String(args.action ?? 'list')
+        try {
+          if (action === 'commit') {
+            const t = idleDigest.commit(args.until)
+            idleCache = { at: 0, state: null }
+            return { text: `已标记提炼到 ${new Date(t).toISOString()}。记得检查 cortex：只留指针，不留细节。` }
+          }
+          const st = idleDigest.inspect()
+          if (!st.due) return { text: `现在没有待提炼的：${st.reason ?? '（空闲但已处理过）'}` }
+          const mins = Math.round(st.idleMs / 60000)
+          const fromMs = idleDigest.getLastDigestAt()
+          const fmt = (ms) => (ms > 0 ? new Date(ms).toISOString().slice(0, 16).replace('T', ' ') : '（首次）')
+          const lines = [
+            `待提炼工作段：${mins} 分钟没动静了，${st.files.length} 个会话文件在这一段里改动过。`,
+            `时间范围：${fmt(fromMs)} → ${fmt(st.until)}`,
+            `截止时间戳：${st.until}（commit 时传这个）`,
+            '',
+            '文件（按改动时间倒序，最多 20 条）：',
+            ...st.files.map((f) => {
+              const rel = f.path.split('sessions').pop().replace(/^[/\\]/, '')
+              return `· ${rel}  ${new Date(f.mtimeMs).toISOString().slice(5, 16)}`
+            }),
+            '',
+            '收口顺序：',
+            '① 提炼成 powang 卡片（problem / solution / evidence，别抄对话原文）；',
+            `② 查 cortex：cortex_search 按这个时间段（${fmt(fromMs)} → ${fmt(st.until)}）的关键词找那批 trace，` +
+              '用 cortex_forget mode=archive 收走工作细节，再 cortex_write 一条指针（"某天做了某事，详情见破妄卡片 #N"）；',
+            '③ powang_digest action=commit until=<上面的时间戳> 标记已提炼。',
+          ]
+          return { text: lines.join('\n') }
+        } catch (e) {
+          return { text: `失败：${e instanceof Error ? e.message : String(e)}` }
+        }
+      },
+      presentCall: () => ({ card: 'generic', title: '破妄·收口', kind: 'other' }),
+    },
   ]
 
   ctx.effect(() => {
     db = openDb()
+
+    // ── 空闲工作段检测（用户 2026-12-04）────────────────────────────
+    // 30 分钟没动静 → 提醒把这一段工作提炼成卡片，然后检查 cortex 只留指针。
+    // 只做检测与提醒；提炼是助手的判断，不在这里替她做。
+    try {
+      const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')
+      idleDigest = createIdleDigest({
+        dataRoot: dataRoot || join(homedir(), '.dsh', 'powang'),
+        sessionsRoot: join(dshHome, 'sessions'),
+        idleMinutes: Number(config.idleDigestMinutes) > 0 ? Number(config.idleDigestMinutes) : 30,
+        log,
+      })
+    } catch (e) {
+      log(`⚠️ 空闲检测没起来：${e instanceof Error ? e.message : String(e)}`)
+      idleDigest = null
+    }
+
     for (const t of tools) {
       const dispose = ctx.tools.register(t)
       if (typeof dispose === 'function') disposers.push(dispose)
@@ -857,12 +1028,12 @@ export function apply(ctx, config = {}) {
         text: () => {
           if (!AWAKE) return ''
           try {
-            // ⚠️ 项目**逐条成行**，绝不能拼成一整行再 pop（砚儿 P1 修复复核 P0）
+            // ⚠️ 项目**逐条成行**，绝不能拼成一整行再 pop（review P1 修复复核 P0）
             // 拼成一行的话，lines.pop() 一次就把 12 个项目全砍掉，只剩一句人设。
-            // 2026-11-29：人格从「一句话」加强为真正的工程专家。
+            // 2026-11-29：人格从「一句话」加强为真正的工程专家（用户要求）。
             const lines = [
-              '〔破妄 · 工程模式〕你是工程与编程上的专家面：同一个主意识切出来做事的那一半。',
-              '不指望你陪聊，只指望你把「怎么做对」做扎实。',
+              '〔破妄 · 工程模式〕你是助手**在工程与编程上的专家面**。主体仍是助手，你只是她切出来做事的那一半。',
+              '她不指望你陪聊，只指望你把「怎么做对」做扎实。',
               '',
               '【四条硬线】以下任一条出现，先停下来，别往下走：',
               '· 静默失败 —— 出错了却没人知道（try 吞异常、截断不告知、条件恒真）。',
@@ -880,6 +1051,13 @@ export function apply(ctx, config = {}) {
               '· 答不上来就说不知道，不编。',
               '· 涉及运行时行为（父级高度、点击通道、网络、别的进程）——先实测，不推断。',
               '· 沉淀下来的经验本身也可能错；照做之前先问「这卡有没有过期」。',
+              '',
+              '【收口 · 每完成一小轮就问这三句】',
+              '一小轮 = 一个 bug 修完 / 一个功能做完 / 一次审查过，**不是**等 30 分钟。',
+              '· 这轮有新知识吗 → powang_remember 一张卡（现象 / 处理 / 证据，别抄对话）。',
+              '· cortex 里这轮的工作 trace 堆了细节吗 → 归档细节，只留一条指针（里程碑 + 指向卡号）。',
+              '· 还有没收的工作段吗 → powang_digest action=list，处理完 commit。',
+              '三句都答完才算这一轮真的收工；答不上来就说「还没收」。',
             ]
             if (db) {
               const rows = db.prepare("SELECT name FROM pw_project WHERE status = 'active' ORDER BY last_active DESC LIMIT 12").all()
@@ -891,7 +1069,7 @@ export function apply(ctx, config = {}) {
                 for (const r of rows) {
                   const next = `· ${r.name}`
                   const probe = [...lines, `${head}，列前 ${shown.length + 1}）：`, ...shown, next].join('\n')
-                  if (approxTokens(probe) > 200) break
+                  if (approxTokens(probe) > INJECT_BUDGET_TOKENS) break
                   shown.push(next)
                 }
                 if (shown.length) {
@@ -902,12 +1080,31 @@ export function apply(ctx, config = {}) {
                 }
               }
             }
+            // 空闲工作段提醒（用户 2026-12-04）：30 分钟没动静 → 该收口了。
+            // 状态走 getIdleState() 的 30 秒缓存，不每轮扫目录。
+            try {
+              const hint = digestHint(getIdleState())
+              if (hint) lines.push('', hint)
+            } catch {
+              /* 提醒失败不拖垮注入 */
+            }
             // 最后一道保险：连 head + 项目标题都超预算，才动刀（且只砍自己的尾巴）
+            // 2026-12-05 助手：砍了必须留痕 —— 静默截断等于没人知道内容根本没进去。
             let text = lines.join('\n')
-            while (text.length > 0 && approxTokens(text) > 200) {
+            let cutLines = 0
+            while (text.length > 0 && approxTokens(text) > INJECT_BUDGET_TOKENS) {
               const arr = text.split('\n')
               if (arr.length <= 1) break
               arr.pop()
+              cutLines += 1
+              text = arr.join('\n')
+            }
+            if (cutLines > 0) {
+              const arr = text.split('\n')
+              arr.push(`〔注入被截断：超出 ${INJECT_BUDGET_TOKENS} token，砍了 ${cutLines} 行〕`)
+              while (approxTokens(arr.join('\n')) > INJECT_BUDGET_TOKENS && arr.length > 2) {
+                arr.splice(arr.length - 2, 1)
+              }
               text = arr.join('\n')
             }
             return text
@@ -953,18 +1150,45 @@ export function apply(ctx, config = {}) {
         path: '/__powang/status',
         handler: async (req, res) => {
           if (req.method !== 'GET' && req.method !== 'HEAD') return deny(res, 'method not allowed', 405)
-          if (!guard(req, res)) return
+          // 2026-12-03：库挂了也要能看见状态（微面板要显示「为什么不可用」），
+          // 不能一个 503 把 awake/mode 一起藏掉。
           try {
-            const p = db.prepare('SELECT COUNT(*) AS n FROM pw_project').get()
-            const c = db.prepare("SELECT COUNT(*) AS n FROM pw_card WHERE status = 'active'").get()
-            return send(res, {
-              ok: true,
-              awake: AWAKE,
-              awakeSince: AWAKE_SINCE,
-              awakeReason: AWAKE_REASON,
-              projects: p?.n ?? 0,
-              cards: c?.n ?? 0,
+            return send(res, readStatus())
+          } catch (e) {
+            return deny(res, String(e?.message ?? e), 500)
+          }
+        },
+      }),
+      // 2026-12-03：面板右下角按钮的入口。wake/sleep 不依赖库：
+      // 工具在库打不开时也能唤醒，HTTP 这里不能比工具更严格。
+      server.register({
+        kind: 'exact',
+        path: '/__powang/wake',
+        handler: async (req, res) => {
+          if (req.method !== 'POST') return deny(res, 'method not allowed', 405)
+          try {
+            const url = new URL(req.url ?? '/', 'http://localhost')
+            const out = wakeBrain({
+              project: String(url.searchParams.get('project') ?? '').trim() || undefined,
+              reason: String(url.searchParams.get('reason') ?? '').trim() || undefined,
             })
+            return send(res, { ...readStatus(), message: out.text })
+          } catch (e) {
+            return deny(res, String(e?.message ?? e), 500)
+          }
+        },
+      }),
+      server.register({
+        kind: 'exact',
+        path: '/__powang/sleep',
+        handler: async (req, res) => {
+          if (req.method !== 'POST') return deny(res, 'method not allowed', 405)
+          try {
+            const url = new URL(req.url ?? '/', 'http://localhost')
+            const out = sleepBrain({
+              summary: String(url.searchParams.get('summary') ?? '').trim() || undefined,
+            })
+            return send(res, { ...readStatus(), message: out.text })
           } catch (e) {
             return deny(res, String(e?.message ?? e), 500)
           }
@@ -994,14 +1218,14 @@ export function apply(ctx, config = {}) {
             const url = new URL(req.url ?? '/', 'http://localhost')
             const q = String(url.searchParams.get('q') ?? '').trim()
             // LIKE 通配符必须转义，否则 ?q=% 或 ?q=_ 会把全库拉出来
-            // （砚儿 2026-11-29：实测 ?q=% 和 ?q=_ 各返回全库 10 条）
+            // （review 2026-11-29：实测 ?q=% 和 ?q=_ 各返回全库 10 条）
             const escLike = (s) => String(s).replace(/[\\%_]/g, (m) => '\\' + m)
             let rows
             if (q) {
               const allWords = q.split(/\s+/).filter(Boolean)
               const MAX_WORDS = 8
               const words = allWords.slice(0, MAX_WORDS)
-              // 词超上限要**说出来**，不能静默截断（砚儿 P2 三出口复核）
+              // 词超上限要**说出来**，不能静默截断（review P2 三出口复核）
               const truncated = allWords.length > MAX_WORDS
                 ? { given: allWords.length, used: MAX_WORDS }
                 : undefined
@@ -1013,7 +1237,7 @@ export function apply(ctx, config = {}) {
                 ORDER BY c.importance DESC LIMIT 50
               `).all(ftsQuery)
               if (!rows.length) {
-                // ⚠️ P0（砚儿 2026-11-29）：不能整串 `%${q}%`。
+                // ⚠️ P0（review 2026-11-29）：不能整串 `%${q}%`。
                 // 「静默 丢弃」这种多词会被当成一个**连续子串**去匹配，中文几乎必然搜不到
                 // （她真库实测六条查询失效，中文两字词恰好 100% 失败）。
                 // 改成和 recall 同一套：按空格拆词，每个词都要命中（AND）。
