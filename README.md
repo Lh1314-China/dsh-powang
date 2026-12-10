@@ -1,4 +1,4 @@
-# dsh-powang · 破妄（助手的左脑）
+# dsh-powang · 破妄（汐儿的左脑）
 
 工程经验与工作记忆的独立库。**睡着时零注入**，醒了才注入专家人格与项目索引。
 
@@ -41,6 +41,16 @@
 只提醒、不替人提炼：哪些是细节、哪些是里程碑，需要判断。
 
 配置：`idleDigestMinutes`（默认 30）。
+
+## 能力与边界
+
+**它能干什么。** 八个工具管一套工程经验库：`powang_remember` 写卡（标题 / 问题 / 做法 / 证据 / 标签），`powang_recall` 检索（FTS trigram + LIKE 两路并行，RRF 融合，可选再叠一路向量），`powang_card` 取全文，`powang_index` 列项目，`powang_wake` / `powang_sleep` 负责「醒来注入项目索引和专家人格 / 睡下归零」，`powang_status` 看状态，`powang_digest` 做空闲工作段收口。睡着时零注入，醒了才占提示词预算。
+
+**它不干什么。** 不读 cortex 的 search / get / write / self，cortex 只当存在性探针；不存身份、情绪、关系、生活记忆（那是 cortex 的事）；不自动提炼——30 分钟没动静只给「待收口」提醒，哪些是细节、哪些是里程碑由人判断；不替 cortex 归档，只打印该敲的命令；不做多用户与权限。
+
+**需要什么依赖。** Node ≥ 22、`node:sqlite` 内置，npm 运行时依赖为零；数据在 `~/.dsh/powang/powang.db`。向量检索是可选加分项，依赖本机已跑起来的 Ollama + bge-m3（1024 维），模型与显存都复用现成的。
+
+**没有依赖时降级成什么。** 没有 Ollama：跳过向量，检索退回 FTS + LIKE + RRF 两路，回执里明说「向量没算上」；FTS 不可用只剩 LIKE 一路；两路都空就照实说没搜到，不编；库打不开只写日志，不拖垮宿主。标题短于 3 字时 trigram 索引搜不出，靠 LIKE 兜。
 
 ## 验证
 
