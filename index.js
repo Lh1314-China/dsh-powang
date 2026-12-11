@@ -29,6 +29,71 @@ let AWAKE = false
 let AWAKE_SINCE = null
 let AWAKE_REASON = ''
 
+// ── 侧栏路由的准入（2026-12-11 A 组，淬审查 P1）──────────────────────
+// 原来 mountRoutes 里的 guard 只看「库打不开就 503」，于是**任意网页**可以用一个普通表单
+// 跨站 POST /__powang/wake|sleep（简单请求，不需要自定义头）：让破妄进工程模式、把任意
+// 文本写进 pw_session。这里按 cortex 的口径补准入，并且要求 Host 是回环/私网 IP 字面量——
+// 这一步专防 DNS rebinding（evil.com 解析到本机 IP 时，Host 仍是域名，不是 IP，过不去）。
+// Origin 只要求「有就必须与 Host 一致」；'null'（沙箱 iframe / 非 http 页面）放过，因为
+// 真正挡住跨站的是 Sec-Fetch-Site 与 Host 两道。
+const LOCAL_HOSTNAME = /^(?:localhost|127\.0\.0\.1|\[::1\]|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})$/i
+
+// 2026-12-11 B 组（淬审查 P1）：项目名会被拼进 system prompt 的「项目（活跃 N）」行。
+// 名字带换行就能伪造出看起来像系统规则的新行；这里统一压成单行、去控制字符、限长。
+// 写入口也用它，读出口也用它——老卡片里已经有换行的，注入时同样会被压平。
+export function cleanInlineName(raw, max = 40) {
+  return String(raw ?? '')
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max)
+}
+
+// 写入侧用同一套规则，但「太长」要明确拒绝（而不是悄悄截断成另一个名字）。
+// 注意：长度判断必须在截断之前量原文，否则判断永远为假。
+export function normalizeProjectInput(raw) {
+  const text = String(raw ?? '')
+  if (text.trim().length > 60) return { name: '', error: 'project 名超过 60 字，请压缩。' }
+  return { name: cleanInlineName(text, 60), error: null }
+}
+
+export function isTrustedRequest(req) {
+  const headers = req?.headers ?? {}
+  const site = String(headers['sec-fetch-site'] ?? '').toLowerCase()
+  if (site && site !== 'same-origin' && site !== 'none') return false
+  const host = String(headers.host ?? '')
+  if (!host) return false
+  let hostname
+  try {
+    hostname = new URL(`http://${host}`).hostname
+  } catch {
+    return false
+  }
+  if (!LOCAL_HOSTNAME.test(hostname)) return false
+  const origin = String(headers.origin ?? '')
+  // 桌面端（Electron/webview）里页面的 Origin 可能是 'null' 或 file:// —— 都不是远程站点，
+  // 挡跨站靠的是上面 Sec-Fetch-Site 与 Host 两道；这里只拦「有 Origin 且与 Host 不一致」的 http(s)。
+  if (origin && origin !== 'null' && !origin.startsWith('file://')) {
+    try {
+      if (new URL(origin).host !== host) return false
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
+// 2026-12-11（第二轮复审 P1）：Host 只证明「请求头长得像本机」，不证明「对端是本机」。
+// webServer 若绑在 0.0.0.0，同一 Wi-Fi 的设备带 `Host: 192.168.x.x` 也能过 Host 判据。
+// 写路由（wake/sleep）额外要求对端地址是回环：读面板可以放宽，写不行。
+export function isLoopbackAddress(value) {
+  const address = String(value ?? '').toLowerCase().replace(/^\[|\]$/g, '')
+  if (address === '::1' || address === '0:0:0:0:0:0:0:1') return true
+  if (address.startsWith('127.')) return true
+  if (address.startsWith('::ffff:127.')) return true
+  return false
+}
+
 const SCHEMA_VERSION = 2
 
 // P1 建的表；P2.5 加 pw_vec（语义向量，复用 cortex 的 bge-m3）
@@ -335,13 +400,14 @@ export function apply(ctx, config = {}) {
     }
     AWAKE = true
     AWAKE_SINCE = nowIso()
-    AWAKE_REASON = String(reason ?? '').slice(0, 200)
-    const scope = project ? `（限定项目：${project}）` : ''
+    AWAKE_REASON = cleanInlineName(reason, 200)
+    const scopeProject = cleanInlineName(project, 60)
+    const scope = scopeProject ? `（限定项目：${scopeProject}）` : ''
     let projLine = ''
     try {
       if (db) {
         const rows = db.prepare("SELECT name, status FROM pw_project WHERE status = 'active' ORDER BY last_active DESC LIMIT 12").all()
-        if (rows.length) projLine = `\n活跃项目 ${rows.length}：${rows.map((r) => r.name).join(' / ')}`
+        if (rows.length) projLine = `\n活跃项目 ${rows.length}：${rows.map((r) => cleanInlineName(r.name)).join(' / ')}`
       }
     } catch { /* 读不到就不报项目 */ }
     // P2.5：醒来顺手把没向量的旧卡补上（异步，不阻塞唤醒）
@@ -455,7 +521,9 @@ export function apply(ctx, config = {}) {
       return {
         ...base,
         dbOk: true,
-        dbPath: join(dataRoot, 'powang.db'),
+        // 2026-12-11（第二轮复审 P2）：只回相对位置，不回绝对路径
+        // （绝对路径是「精准打路径」的前置情报；局域网读面板时尤其不该给）。
+        dbPath: 'powang.db',
         projects: p?.n ?? 0,
         cards: total,
         vectors,
@@ -598,7 +666,9 @@ export function apply(ctx, config = {}) {
         try {
           // 项目不存在就建（记一条工程经验时不该被"先建项目"卡住）
           let projectId = null
-          const projName = String(args.project ?? '').trim()
+          const projectInput = normalizeProjectInput(args.project)
+          if (projectInput.error) return { text: `拒绝：${projectInput.error}` }
+          const projName = projectInput.name
           if (projName) {
             const found = db.prepare('SELECT id FROM pw_project WHERE name = ?').get(projName)
             if (found) {
@@ -1067,7 +1137,7 @@ export function apply(ctx, config = {}) {
                 const head = `项目（活跃 ${rows.length}`
                 const shown = []
                 for (const r of rows) {
-                  const next = `· ${r.name}`
+                  const next = `· ${cleanInlineName(r.name) || '(未命名)'}`
                   const probe = [...lines, `${head}，列前 ${shown.length + 1}）：`, ...shown, next].join('\n')
                   if (approxTokens(probe) > INJECT_BUDGET_TOKENS) break
                   shown.push(next)
@@ -1141,6 +1211,8 @@ export function apply(ctx, config = {}) {
 
   const mountRoutes = (server) => {
     const guard = (req, res) => {
+      // 2026-12-11：先过准入，再看库 —— 反过来的话，跨站请求会先拿到 503 以外的东西。
+      if (!isTrustedRequest(req)) { deny(res, 'forbidden', 403); return false }
       if (!db) { deny(res, '破妄不可用：库打不开', 503); return false }
       return true
     }
@@ -1150,6 +1222,7 @@ export function apply(ctx, config = {}) {
         path: '/__powang/status',
         handler: async (req, res) => {
           if (req.method !== 'GET' && req.method !== 'HEAD') return deny(res, 'method not allowed', 405)
+          if (!isTrustedRequest(req)) return deny(res, 'forbidden', 403)
           // 2026-12-03：库挂了也要能看见状态（微面板要显示「为什么不可用」），
           // 不能一个 503 把 awake/mode 一起藏掉。
           try {
@@ -1166,6 +1239,9 @@ export function apply(ctx, config = {}) {
         path: '/__powang/wake',
         handler: async (req, res) => {
           if (req.method !== 'POST') return deny(res, 'method not allowed', 405)
+          if (!isTrustedRequest(req)) return deny(res, 'forbidden', 403)
+          // 写路由额外要求对端是回环：Host 判据挡不住「同一 Wi-Fi 的另一台设备」。
+          if (!isLoopbackAddress(req.socket?.remoteAddress)) return deny(res, 'loopback-only', 403)
           try {
             const url = new URL(req.url ?? '/', 'http://localhost')
             const out = wakeBrain({
@@ -1183,6 +1259,8 @@ export function apply(ctx, config = {}) {
         path: '/__powang/sleep',
         handler: async (req, res) => {
           if (req.method !== 'POST') return deny(res, 'method not allowed', 405)
+          if (!isTrustedRequest(req)) return deny(res, 'forbidden', 403)
+          if (!isLoopbackAddress(req.socket?.remoteAddress)) return deny(res, 'loopback-only', 403)
           try {
             const url = new URL(req.url ?? '/', 'http://localhost')
             const out = sleepBrain({
@@ -1291,11 +1369,8 @@ export function apply(ctx, config = {}) {
   }
 }
 
-// 仅 selftest 用
-export const __test = {
-  isAwake: () => AWAKE,
-  reset: () => { AWAKE = false; AWAKE_SINCE = null; AWAKE_REASON = '' },
-}
+// （2026-12-11：原 `__test` 导出只在注释里说「仅 selftest 用」，但仓库里没有任何
+//  selftest / 测试引用它 —— 属于「写了没接线」的死导出，删掉。真机态请用 status 路由。）
 
 
 
