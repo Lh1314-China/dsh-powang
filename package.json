@@ -1,13 +1,14 @@
 {
   "name": "dsh-powang",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "type": "module",
-  "description": "DSH companion: an engineering left-brain (project memory, per-project cards, warm/sleep session state) for DeepSeek Harness.",
+  "description": "破妄 · 助手的左脑：工作记忆与时序经验检索（独立可用，可选与 cortex 联动）",
   "main": "index.js",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./icon": "./icon.jpg"
   },
   "files": [
     "index.js",
@@ -16,7 +17,8 @@
     "cordis.patch.yml",
     "CHANGELOG.md",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "icon.jpg"
   ],
   "dsh": {
     "manifestVersion": 1,
@@ -57,5 +59,6 @@
   "bugs": {
     "url": "https://github.com/Lh1314-China/dsh-powang/issues"
   },
-  "homepage": "https://github.com/Lh1314-China/dsh-powang#readme"
+  "homepage": "https://github.com/Lh1314-China/dsh-powang#readme",
+  "icon": "./icon.jpg"
 }
