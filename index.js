@@ -19,6 +19,11 @@ import { join, dirname } from 'node:path'
 import { mkdirSync, existsSync } from 'node:fs'
 import { createIdleDigest, digestHint } from './idle-digest.mjs'
 
+// 数据根必须跟着 DSH_HOME 走。写死 ~/.dsh 会让同一台机器上的两个实例
+// （桌面 + web）共用同一个库，各自看到对方的经验卡——2026-12-12 就是这样：
+// 另一个实例设了独立的 DSH_HOME，powang 却仍然打开了本机的 ~/.dsh/powang。
+const dshHomeDir = () => process.env.DSH_HOME || join(homedir(), '.dsh')
+
 export const name = 'dsh-powang'
 export const inject = ['tools', 'systemPrompt']
 
@@ -306,7 +311,7 @@ export function apply(ctx, config = {}) {
   }
 
   const openDb = () => {
-    dataRoot = config.dataRoot || join(homedir(), '.dsh', 'powang')
+    dataRoot = config.dataRoot || join(dshHomeDir(), 'powang')
     let handle = null
     try {
       if (!existsSync(dataRoot)) mkdirSync(dataRoot, { recursive: true })
@@ -1075,7 +1080,7 @@ export function apply(ctx, config = {}) {
     try {
       const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')
       idleDigest = createIdleDigest({
-        dataRoot: dataRoot || join(homedir(), '.dsh', 'powang'),
+        dataRoot: dataRoot || join(dshHomeDir(), 'powang'),
         sessionsRoot: join(dshHome, 'sessions'),
         idleMinutes: Number(config.idleDigestMinutes) > 0 ? Number(config.idleDigestMinutes) : 30,
         log,

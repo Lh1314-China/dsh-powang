@@ -1,6 +1,6 @@
 {
   "name": "dsh-powang",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "type": "module",
   "description": "破妄 · 助手的左脑：工作记忆与时序经验检索（独立可用，可选与 cortex 联动）",
   "main": "index.js",
