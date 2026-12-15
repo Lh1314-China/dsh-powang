@@ -1,6 +1,6 @@
-﻿# 破妄重启验证 v3：脱离 DSH 进程树（计划任务拉起），端口按「目标路由 200」确认而不是取第一个
+# 破妄重启验证 v3：脱离 DSH 进程树（计划任务拉起），端口按「目标路由 200」确认而不是取第一个
 $ErrorActionPreference = 'Continue'
-$base = 'C:\Users\L1361\Documents\deepseek-harness\default-workspace\plugins\dsh-powang'
+$base = Split-Path -Parent $MyInvocation.MyCommand.Path
 $log = Join-Path $base 'restart-verify.log'
 function W($m) { Add-Content -Path $log -Value ("[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $m) -Encoding UTF8 }
 W '=== restart-and-verify v3 start ==='
@@ -30,7 +30,7 @@ W 'old process gone'
 
 # 1.5) 备份 Cookies（welcome 认证故障的现场）
 try {
-  $src = 'C:\Users\L1361\AppData\Roaming\@deepseek-ai\dsh-desktop\Network'
+  $src = Join-Path $env:APPDATA '@deepseek-ai\dsh-desktop\Network'
   $dst = Join-Path $base '_backup\cookies-20261203'
   New-Item -ItemType Directory -Path $dst -Force | Out-Null
   Copy-Item "$src\Cookies" $dst -Force -ErrorAction Stop

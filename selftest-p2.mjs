@@ -6,7 +6,7 @@ const ROOT = join(process.env.TEMP || '.', 'powang-p2test')
 rmSync(ROOT, { recursive: true, force: true })
 mkdirSync(ROOT, { recursive: true })
 
-const mod = await import('file:///C:/Users/L1361/Documents/deepseek-harness/default-workspace/plugins/dsh-powang/index.js?t=' + Date.now())
+const mod = await import('./index.js?t=' + Date.now())
 
 const registered = new Map()
 const sections = []

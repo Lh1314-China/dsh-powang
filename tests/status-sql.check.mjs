@@ -2,8 +2,10 @@
 // 2026-11-29 review复核指出：这脚本原来只打印、不断言，永远 exit 0 —— 是「恒真的检查」。
 // 现在改成：不变量断言 + 一条**反例**（证明它真能失败）。
 import { DatabaseSync } from 'node:sqlite'
+import os from 'node:os'
+import path from 'node:path'
 
-const dbPath = 'C:\\Users\\L1361\\.dsh\\powang\\powang.db'
+const dbPath = process.env.POWANG_DB || path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'powang', 'powang.db')
 const problems = []
 
 let db

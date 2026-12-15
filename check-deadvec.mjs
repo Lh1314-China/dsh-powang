@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 const ROOT = join(process.env.TEMP || '.', 'powang-dead')
 rmSync(ROOT, { recursive: true, force: true }); mkdirSync(ROOT, { recursive: true })
-const mod = await import('file:///C:/Users/L1361/Documents/deepseek-harness/default-workspace/plugins/dsh-powang/index.js?t=' + Date.now())
+const mod = await import('./index.js?t=' + Date.now())
 const reg = new Map(); const dis = []
 const ctx = { logger:{info(){},error(){}}, tools:{register(t){reg.set(t.name,t);return()=>reg.delete(t.name)}}, systemPrompt:{section(){return()=>{}}}, effect(fn){dis.push(fn())}, get(){return null} }
 mod.apply(ctx, { dataRoot: ROOT })

@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 const ROOT = join(process.env.TEMP || '.', 'powang-mig')
 rmSync(ROOT, { recursive: true, force: true }); mkdirSync(ROOT, { recursive: true })
 
-const mod = await import('file:///C:/Users/L1361/Documents/deepseek-harness/default-workspace/plugins/dsh-powang/index.js?t=' + Date.now())
+const mod = await import('./index.js?t=' + Date.now())
 function boot(tag) {
   const reg = new Map(); const dis = []
   const logs = []
