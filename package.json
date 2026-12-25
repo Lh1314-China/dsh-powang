@@ -1,0 +1,66 @@
+{
+  "name": "dsh-powang",
+  "version": "0.2.12",
+  "type": "module",
+  "description": "破妄 · 助手的左脑：工作记忆与时序经验检索（独立可用，可选与 cortex 联动）",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./icon": "./icon.jpg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "idle-digest.mjs",
+    "cordis.patch.yml",
+    "CHANGELOG.md",
+    "README.md",
+    "docs",
+    "LICENSE",
+    "icon.jpg"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    }
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.0-rc.2 <0.5.0"
+  },
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "mcp",
+    "knowledge-base",
+    "engineering-memory",
+    "sqlite",
+    "full-text-search",
+    "lessons-learned",
+    "ai-tools",
+    "engineering",
+    "agent-tools"
+  ],
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lh1314-China/dsh-powang.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Lh1314-China/dsh-powang/issues"
+  },
+  "homepage": "https://github.com/Lh1314-China/dsh-powang#readme",
+  "icon": "./icon.jpg"
+}

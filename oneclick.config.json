@@ -1,0 +1,74 @@
+{
+  "name": "dsh-powang",
+  "version": "0.2.12",
+  "title": "破妄",
+  "summary": "助手的左脑：工程经验与工作记忆的独立库。睡着时零注入，醒来才注入专家人格与项目索引，按问题检索可复用的经验卡。",
+  "capabilities": [
+    "8 个 powang_* 工具：wake / sleep / status / remember / recall / card / index / digest",
+    "工程经验卡：标题/问题/做法/证据/标签；SQLite 持久化 + FTS trigram + LIKE + RRF 检索，可选向量",
+    "睡着时零注入，醒来才注入项目索引与专家人格；每轮职责提醒不自动代劳判断",
+    "空闲收口：30 分钟没动静给出待收口提示；digest list 列出改动会话并支持 commit 标记",
+    "数据根跟随 DSH_HOME（<DSH_HOME>/powang/powang.db），不设时回退 ~/.dsh；独立可用，不读写 cortex 的 search/get/write/self",
+    "兼容 DSH 0.2.0-rc.2 ~ 0.4.x（以 package.json engines.dsh 为准）；0.4.0-alpha.1 隔离实例实测通过"
+  ],
+  "limits": [
+    "只保存工程经验与工作记忆，不存身份/情绪/关系/生活记忆（这些属于 cortex）",
+    "空闲收口只提醒，不自动提炼；哪些是细节、哪些是里程碑由使用者判断",
+    "向量检索仅在本机已有 Ollama + bge-m3（1024 维）时启用；缺失时退回 FTS+LIKE+RRF 两路",
+    "标题短于 3 字时 trigram 搜不出，靠 LIKE 兜底；FTS 不可用只剩 LIKE",
+    "数据是本机 SQLite 文件（<DSH_HOME>/powang/powang.db）；卸载不会自动删除数据",
+    "安装后需重启 DSH（或重载插件）生效；卸载：dsh plugin --profile desktop remove dsh-powang"
+  ],
+  "coworkers": [
+    {
+      "plugin": "dsh-cortex-memory",
+      "why": "可选联动：破妄存「怎么做对」，cortex 存「我是谁/经历过什么」；不是必需依赖"
+    }
+  ],
+  "engines": [
+    {
+      "name": "Node.js >= 22",
+      "why": "使用 node:sqlite 内置模块；插件 npm 运行时依赖为零"
+    },
+    {
+      "name": "DeepSeek Harness >= 0.2.0-rc.2 < 0.5.0",
+      "why": "兼容范围见 package.json engines.dsh；0.4.0-alpha.1 已隔离实测"
+    }
+  ],
+  "next": "装完重启 DSH。先让 agent 调 powang_wake 醒来（或 powang_status 看状态），再用 powang_remember 记一张经验卡、powang_recall 检索。",
+  "tools": [
+    {
+      "name": "powang_wake",
+      "what": "唤醒破妄（工程模式），注入项目索引与专家人格，回执带待收口提示"
+    },
+    {
+      "name": "powang_sleep",
+      "what": "睡下，注入归零；可留一句本场摘要"
+    },
+    {
+      "name": "powang_status",
+      "what": "状态：醒着吗、库在哪、项目/卡片/schema，以及待收口 digest 提示"
+    },
+    {
+      "name": "powang_remember",
+      "what": "写一张工程经验卡（标题/问题/做法/证据/标签）"
+    },
+    {
+      "name": "powang_recall",
+      "what": "检索经验（FTS + LIKE + RRF，可选向量）"
+    },
+    {
+      "name": "powang_card",
+      "what": "读一张经验卡全文"
+    },
+    {
+      "name": "powang_index",
+      "what": "列项目清单"
+    },
+    {
+      "name": "powang_digest",
+      "what": "空闲工作段收口：list 看这一段、commit 标记已提炼"
+    }
+  ],
+  "toolCount": 8
+}

@@ -1,0 +1,17 @@
+﻿node_modules/
+dist/
+results/
+tmp/
+*.tgz
+*.zip
+*.bak
+*.bak-*
+*.log
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.DS_Store
+
+# 本地备份（截图/浏览器数据库），绝不入库
+_backup/
+
